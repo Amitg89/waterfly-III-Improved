@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:logging/logging.dart';
@@ -24,8 +25,9 @@ class _HomeCardsState extends State<HomeCards>
   final Logger log = Logger("Pages.Home.Cards");
 
   late Future<List<AccountRead>> _cardsFuture;
-  Map<String, Future<double>> _chargeFutures = <String, Future<double>>{};
-  late ({DateTime start, DateTime end}) _cycle;
+  Map<String, Future<CardBillingCycle>> _cycleFutures =
+      <String, Future<CardBillingCycle>>{};
+  late ({DateTime start, DateTime end}) _fallbackCycle;
 
   @override
   void initState() {
@@ -38,25 +40,21 @@ class _HomeCardsState extends State<HomeCards>
 
   Future<List<AccountRead>> _fetchCards() async {
     final FireflyIii api = context.read<FireflyService>().api;
-    // Compute the cycle once per (re)load.
-    _cycle = currentCycle(
-      DateTime.now(),
+    final DateTime now = DateTime.now();
+    // Only used for a card that has no billing dates of its own to read.
+    _fallbackCycle = currentCycle(
+      now,
       context.read<SettingsProvider>().creditCardCycleDay,
     );
     final List<AccountRead> cards = await fetchCreditCardAccounts(api);
-    // Kick off all upcoming-charge fetches concurrently; each row renders its
+    // Kick off all billing-cycle fetches concurrently; each row renders its
     // own progress placeholder until its future completes.
-    final Map<String, Future<double>> chargeFutures =
-        <String, Future<double>>{};
+    final Map<String, Future<CardBillingCycle>> cycleFutures =
+        <String, Future<CardBillingCycle>>{};
     for (final AccountRead card in cards) {
-      chargeFutures[card.id] = fetchUpcomingCharge(
-        api,
-        card.id,
-        _cycle.start,
-        _cycle.end,
-      );
+      cycleFutures[card.id] = fetchCardBillingCycle(api, card.id, now);
     }
-    _chargeFutures = chargeFutures;
+    _cycleFutures = cycleFutures;
     return cards;
   }
 
@@ -187,14 +185,22 @@ class _HomeCardsState extends State<HomeCards>
           Material(
             type: MaterialType.transparency,
             child: InkWell(
-              onTap:
-                  () => showCardSheet(
+              onTap: () async {
+                final CardBillingCycle? cycle =
+                    await _cycleFutures[card.id];
+                if (!context.mounted) {
+                  return;
+                }
+                unawaited(
+                  showCardSheet(
                     context,
                     account: card,
-                    prevCharge: _cycle.start,
-                    nextCharge: _cycle.end,
+                    prevCharge: cycle?.prevCharge ?? _fallbackCycle.start,
+                    nextCharge: cycle?.nextCharge ?? _fallbackCycle.end,
                     gradientIndex: gradientIndex,
                   ),
+                );
+              },
               child: Padding(
                 padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 16, 12),
                 child: Row(
@@ -265,9 +271,12 @@ class _HomeCardsState extends State<HomeCards>
     CurrencyRead currency,
     Color faceFg,
   ) {
-    return FutureBuilder<double>(
-      future: _chargeFutures[card.id],
-      builder: (BuildContext context, AsyncSnapshot<double> snapshot) {
+    return FutureBuilder<CardBillingCycle>(
+      future: _cycleFutures[card.id],
+      builder: (
+        BuildContext context,
+        AsyncSnapshot<CardBillingCycle> snapshot,
+      ) {
         if (snapshot.connectionState != ConnectionState.done) {
           return SizedBox(
             width: 20,
@@ -286,7 +295,11 @@ class _HomeCardsState extends State<HomeCards>
             color: Theme.of(context).colorScheme.error,
           );
         }
-        final double charge = snapshot.data!;
+        final CardBillingCycle cycle = snapshot.data!;
+        final double charge = cycle.charge;
+        // A card with no upcoming billing date has nothing to bill; fall back
+        // to the configured cycle day only so the caption reads sensibly.
+        final DateTime chargeOn = cycle.nextCharge ?? _fallbackCycle.end;
         return Column(
           mainAxisSize: MainAxisSize.min,
           mainAxisAlignment: MainAxisAlignment.center,
@@ -305,7 +318,7 @@ class _HomeCardsState extends State<HomeCards>
             ),
             const SizedBox(height: 2),
             Text(
-              S.of(context).cardsChargeOn(DateFormat.yMd().format(_cycle.end)),
+              S.of(context).cardsChargeOn(DateFormat.yMd().format(chargeOn)),
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                 color: faceFg.withAlpha(0xA8), // ~66 %
               ),

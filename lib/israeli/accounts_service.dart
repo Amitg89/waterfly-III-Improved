@@ -233,3 +233,133 @@ Future<List<TransactionRead>> fetchCycleTransactions(
   );
   return filtered;
 }
+
+/// A credit card's real billing cycle, derived from the billing dates present
+/// in its own transactions rather than from a fixed calendar day.
+///
+/// [nextCharge] is the card's upcoming billing date and [charge] the amount
+/// that will be billed on it. Both are null / 0 when the card has no upcoming
+/// bill (an inactive or closed card).
+typedef CardBillingCycle = ({
+  DateTime? prevCharge,
+  DateTime? nextCharge,
+  List<TransactionRead> upcomingTransactions,
+  double charge,
+});
+
+/// How far back and forward to look for billing dates. Bills are monthly, so
+/// a ~6-week forward reach always contains the next one; going wider would
+/// start pulling later instalments of a split purchase.
+const int _billingLookbackDays = 40;
+const int _billingLookaheadDays = 46;
+
+DateTime _dayOf(DateTime d) {
+  final DateTime local = d.toLocal();
+  return DateTime(local.year, local.month, local.day);
+}
+
+/// Picks the billing dates surrounding [today] out of the dates a card
+/// actually has.
+///
+/// A bill dated today counts as already charged, so it lands in `prevCharge` —
+/// the same rule the fixed-cycle logic used.
+({DateTime? prevCharge, DateTime? nextCharge}) splitBillingDates(
+  Iterable<DateTime> billingDays,
+  DateTime today,
+) {
+  DateTime? prevCharge;
+  DateTime? nextCharge;
+  for (final DateTime day in billingDays) {
+    if (day.isAfter(today)) {
+      if (nextCharge == null || day.isBefore(nextCharge)) {
+        nextCharge = day;
+      }
+    } else if (prevCharge == null || day.isAfter(prevCharge)) {
+      prevCharge = day;
+    }
+  }
+  return (prevCharge: prevCharge, nextCharge: nextCharge);
+}
+
+/// Resolves a card's billing cycle from its own data.
+///
+/// Israeli issuers move a billing date off a non-business day — when the 10th
+/// falls on a Saturday the bill is dated the 11th — and different issuers on
+/// the same account list do it differently. Deriving the window from one
+/// global "cycle day" therefore misses a whole card's bill by a day or two and
+/// silently reports zero, so the dates are read from the transactions instead.
+///
+/// The upcoming bill is every transaction carrying the earliest billing date
+/// after today — one bill, not everything in the future, so later instalments
+/// of a split purchase are left for the months they belong to.
+Future<CardBillingCycle> fetchCardBillingCycle(
+  FireflyIii api,
+  String accountId,
+  DateTime now,
+) async {
+  final DateTime today = _dayOf(now);
+  final List<TransactionRead> transactions = await _searchProcessDateWindow(
+    api,
+    accountId,
+    today.subtract(const Duration(days: _billingLookbackDays)),
+    today.add(const Duration(days: _billingLookaheadDays)),
+  );
+
+  final List<DateTime> billingDays = <DateTime>[];
+  for (final TransactionRead transaction in transactions) {
+    for (final TransactionSplit split in transaction.attributes.transactions) {
+      if (!_isCardCycleType(split.type) || split.processDate == null) {
+        continue;
+      }
+      billingDays.add(_dayOf(split.processDate!));
+    }
+  }
+  final ({DateTime? prevCharge, DateTime? nextCharge}) bounds =
+      splitBillingDates(billingDays, today);
+  final DateTime? prevCharge = bounds.prevCharge;
+  final DateTime? nextCharge = bounds.nextCharge;
+
+  if (nextCharge == null) {
+    return (
+      prevCharge: prevCharge,
+      nextCharge: null,
+      upcomingTransactions: <TransactionRead>[],
+      charge: 0.0,
+    );
+  }
+
+  double charge = 0;
+  final List<TransactionRead> upcoming = <TransactionRead>[];
+  for (final TransactionRead transaction in transactions) {
+    bool belongs = false;
+    for (final TransactionSplit split in transaction.attributes.transactions) {
+      if (!_isCardCycleType(split.type) ||
+          split.processDate == null ||
+          _dayOf(split.processDate!) != nextCharge) {
+        continue;
+      }
+      belongs = true;
+      final double amount = double.tryParse(split.amount) ?? 0;
+      charge +=
+          split.type == TransactionTypeProperty.withdrawal ? amount : -amount;
+    }
+    if (belongs) {
+      upcoming.add(transaction);
+    }
+  }
+  upcoming.sort(
+    (TransactionRead a, TransactionRead b) => b
+        .attributes
+        .transactions
+        .first
+        .date
+        .compareTo(a.attributes.transactions.first.date),
+  );
+
+  return (
+    prevCharge: prevCharge,
+    nextCharge: nextCharge,
+    upcomingTransactions: upcoming,
+    charge: charge,
+  );
+}

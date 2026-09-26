@@ -28,10 +28,17 @@ class _CardCharge {
     required this.account,
     required this.charge,
     required this.transactions,
+    required this.prevCharge,
+    required this.nextCharge,
   });
   final AccountRead account;
   final double charge;
   final List<TransactionRead> transactions;
+
+  /// The card's own billing dates, read from its transactions. Null when the
+  /// card has no upcoming bill.
+  final DateTime? prevCharge;
+  final DateTime? nextCharge;
 }
 
 /// One month of income data: all deposits into the bank accounts ([total])
@@ -170,7 +177,6 @@ List<_IncomeMonth> _groupIncomeByMonth(
 
 Future<_OverviewData> _loadOverviewData(
   FireflyIii api,
-  int cycleDay,
   List<String> salaryKeywords,
 ) async {
   // 1. Fetch bank accounts and credit cards concurrently.
@@ -182,48 +188,28 @@ Future<_OverviewData> _loadOverviewData(
     fetchCreditCardAccounts(api),
   ).wait;
 
-  // 2. Build cycle window.
-  final ({DateTime start, DateTime end}) cycle = currentCycle(
-    DateTime.now(),
-    cycleDay,
+  // 2. Resolve each card's own billing cycle concurrently. Issuers shift a
+  //    billing date off a non-business day independently of each other, so a
+  //    single global window would miss a whole card's bill.
+  final List<CardBillingCycle> cardCycles = await Future.wait(
+    cards.map(
+      (AccountRead card) =>
+          fetchCardBillingCycle(api, card.id, DateTime.now()),
+    ),
   );
 
-  // 3. Fetch cycle transactions for every card concurrently.
-  final List<Future<List<TransactionRead>>> cycleFutures = cards
-      .map(
-        (AccountRead card) => fetchCycleTransactions(
-          api,
-          card.id,
-          cycle.start,
-          cycle.end,
-        ),
-      )
-      .toList();
-  final List<List<TransactionRead>> cycleTxLists = await Future.wait(
-    cycleFutures,
-  );
-
-  // 4. Build _CardCharge list: compute charge from transactions (no extra call).
-  //    charge = withdrawals − deposits (same logic as fetchUpcomingCharge).
+  // 3. Build _CardCharge list straight from the resolved cycles.
   final List<_CardCharge> cardCharges = <_CardCharge>[];
   for (int i = 0; i < cards.length; i++) {
-    final List<TransactionRead> txs = cycleTxLists[i];
-    double charge = 0;
-    for (final TransactionRead tx in txs) {
-      for (final TransactionSplit split in tx.attributes.transactions) {
-        final bool isCardType =
-            split.type == TransactionTypeProperty.withdrawal ||
-            split.type == TransactionTypeProperty.deposit;
-        if (!isCardType) continue;
-        final double amount = double.tryParse(split.amount) ?? 0;
-        charge +=
-            split.type == TransactionTypeProperty.withdrawal
-                ? amount
-                : -amount;
-      }
-    }
+    final CardBillingCycle cycle = cardCycles[i];
     cardCharges.add(
-      _CardCharge(account: cards[i], charge: charge, transactions: txs),
+      _CardCharge(
+        account: cards[i],
+        charge: cycle.charge,
+        transactions: cycle.upcomingTransactions,
+        prevCharge: cycle.prevCharge,
+        nextCharge: cycle.nextCharge,
+      ),
     );
   }
 
@@ -295,11 +281,7 @@ class _HomeOverviewState extends State<HomeOverview>
   Future<_OverviewData> _load() {
     final FireflyIii api = context.read<FireflyService>().api;
     final SettingsProvider settings = context.read<SettingsProvider>();
-    return _loadOverviewData(
-      api,
-      settings.creditCardCycleDay,
-      settings.salaryKeywordsList,
-    );
+    return _loadOverviewData(api, settings.salaryKeywordsList);
   }
 
   Future<void> _refresh() async {
@@ -638,6 +620,17 @@ class _BankEntry extends StatelessWidget {
 
 class _StatChipsRow extends StatelessWidget {
   const _StatChipsRow({required this.data, required this.cycleDay});
+
+  /// The soonest billing date across all cards, or null when none is upcoming.
+  DateTime? get _nextChargeDate {
+    DateTime? soonest;
+    for (final _CardCharge card in data.cardCharges) {
+      final DateTime? date = card.nextCharge;
+      if (date == null) continue;
+      if (soonest == null || date.isBefore(soonest)) soonest = date;
+    }
+    return soonest;
+  }
   final _OverviewData data;
   final int cycleDay;
 
@@ -667,7 +660,10 @@ class _StatChipsRow extends StatelessWidget {
 
     chargeCurrency ??= incomeCurrency;
 
-    final String cycleLabel = _ordinal(cycleDay);
+    // Prefer the real billing day the cards report; the configured cycle day
+    // is only a fallback when no card has an upcoming bill.
+    final DateTime? nextChargeDate = _nextChargeDate;
+    final String cycleLabel = _ordinal(nextChargeDate?.day ?? cycleDay);
 
     return Row(
       children: <Widget>[
@@ -1040,15 +1036,15 @@ class _CardFace extends StatelessWidget {
         // Open the card detail sheet (same as Cards tab), with the matching
         // gradient so the sheet header face mirrors this carousel face.
         final SettingsProvider settings = context.read<SettingsProvider>();
-        final ({DateTime start, DateTime end}) cycle = currentCycle(
+        final ({DateTime start, DateTime end}) fallback = currentCycle(
           DateTime.now(),
           settings.creditCardCycleDay,
         );
         showCardSheet(
           context,
           account: cardCharge.account,
-          prevCharge: cycle.start,
-          nextCharge: cycle.end,
+          prevCharge: cardCharge.prevCharge ?? fallback.start,
+          nextCharge: cardCharge.nextCharge ?? fallback.end,
           gradientIndex: gradientIndex,
         );
       },
